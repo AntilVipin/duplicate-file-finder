@@ -1,0 +1,20 @@
+Duplicate File Finder — start here
+==================================
+
+Finds exact duplicate files in a folder on a Mac, by file contents
+(not just name). It only lists them — nothing is deleted or moved.
+Works offline; nothing is uploaded.
+
+EASIEST (full paths + saved report)
+1. Double-click DuplicateFinder.command
+   First time only, if macOS blocks it: right-click it > Open > Open.
+2. Pick the folder to scan.
+3. A report opens in your browser. Report + CSV are saved in
+   ~/Desktop/DuplicateFinderReports/
+
+IN A BROWSER (no install)
+1. Open duplicate-file-finder.html in Safari or Chrome.
+2. Click "Select Folder..." or drag a folder onto the page.
+   Paths are shown relative to the folder you picked.
+
+Full instructions are in README.md.

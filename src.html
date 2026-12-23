@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Duplicate File Finder</title>
+<style>
+  :root{
+    --bg:#f5f5f7; --card:#fff; --text:#1d1d1f; --muted:#6e6e73;
+    --accent:#0071e3; --accent-dark:#005bb5; --border:#d2d2d7;
+    --green:#248a3d; --green-bg:#e6f4ea; --amber:#b25000; --amber-bg:#fdf0e3;
+    --radius:16px;
+  }
+  @media (prefers-color-scheme:dark){
+    :root{--bg:#161617;--card:#1f1f21;--text:#f5f5f7;--muted:#a1a1a6;--border:#3a3a3c;
+      --green:#30d158;--green-bg:#12351c;--amber:#ff9f0a;--amber-bg:#3a2708}
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Arial,sans-serif;
+    background:var(--bg);color:var(--text);line-height:1.45}
+  .wrap{max-width:980px;margin:0 auto;padding:32px 20px 64px}
+  h1{font-size:32px;margin:0 0 6px;letter-spacing:-.02em}
+  .sub{color:var(--muted);margin:0 0 24px}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);
+    padding:22px;margin-bottom:18px}
+  #drop{border:2px dashed var(--border);border-radius:var(--radius);padding:38px 20px;
+    text-align:center;transition:border-color .15s,background .15s}
+  #drop.over{border-color:var(--accent);background:rgba(0,113,227,.06)}
+  #drop p{margin:6px 0;color:var(--muted)}
+  #drop .big{font-size:18px;color:var(--text);font-weight:600}
+  button{font:inherit;cursor:pointer;border-radius:980px;border:1px solid var(--border);
+    background:var(--card);color:var(--text);padding:8px 18px}
+  button:hover{border-color:var(--muted)}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600;padding:11px 26px}
+  button.primary:hover{background:var(--accent-dark)}
+  button:disabled{opacity:.45;cursor:default}
+  button.small{padding:4px 12px;font-size:13px}
+  .opts{display:flex;flex-wrap:wrap;gap:14px 26px;align-items:center;margin-top:18px;font-size:14px}
+  .opts label{display:flex;gap:7px;align-items:center;cursor:pointer}
+  select,input[type=search]{font:inherit;padding:7px 10px;border:1px solid var(--border);
+    border-radius:9px;background:var(--card);color:var(--text)}
+  #progressWrap{display:none}
+  .bar{height:8px;border-radius:99px;background:var(--border);overflow:hidden;margin:10px 0}
+  .bar>div{height:100%;width:0;background:var(--accent);transition:width .15s}
+  #progressText{color:var(--muted);font-size:14px;word-break:break-all}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:18px}
+  .stat{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:16px}
+  .stat .n{font-size:26px;font-weight:700;letter-spacing:-.02em}
+  .stat .l{color:var(--muted);font-size:13px}
+  .toolbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:16px}
+  .toolbar input[type=search]{flex:1;min-width:180px}
+  .group{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);
+    padding:16px 18px;margin-bottom:12px}
+  .group h3{margin:0 0 2px;font-size:16px}
+  .group .meta{color:var(--muted);font-size:13px;margin-bottom:10px}
+  .file{display:flex;gap:10px;align-items:baseline;padding:7px 0;border-top:1px solid var(--border);font-size:14px}
+  .file .path{flex:1;word-break:break-all;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
+  .file .when{color:var(--muted);white-space:nowrap;font-size:12px}
+  .badge{font-size:11px;font-weight:700;letter-spacing:.04em;padding:2px 8px;border-radius:99px;white-space:nowrap}
+  .badge.keep{background:var(--green-bg);color:var(--green)}
+  .badge.dup{background:var(--amber-bg);color:var(--amber)}
+  .note{color:var(--muted);font-size:13px}
+  .hidden{display:none!important}
+  #toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(80px);
+    background:var(--text);color:var(--bg);padding:10px 20px;border-radius:980px;
+    transition:transform .25s;font-size:14px;pointer-events:none}
+  #toast.show{transform:translateX(-50%) translateY(0)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Duplicate File Finder</h1>
+  <p class="sub">Pick a folder on your Mac. Files are compared by their exact contents
+    (SHA-256), not just by name — so two files with different names are still caught,
+    and same-name files with different contents are not flagged. Everything runs locally
+    in this page; nothing is uploaded.</p>
+
+  <div class="card">
+    <div id="drop">
+      <p class="big">Drop a folder here</p>
+      <p>or</p>
+      <p><button class="primary" id="pickBtn" type="button">Select Folder…</button></p>
+      <p class="note">Subfolders are included. The browser only shows paths relative to the
+        folder you pick — use the included <b>DuplicateFinder.command</b> on your Mac if you
+        want full paths and a saved report.</p>
+    </div>
+    <input type="file" id="picker" webkitdirectory directory multiple class="hidden">
+    <div class="opts">
+      <label><input type="checkbox" id="optHidden" checked> Ignore hidden files &amp; folders</label>
+      <label><input type="checkbox" id="optEmpty" checked> Ignore empty (0-byte) files</label>
+      <label>Minimum size
+        <select id="optMin">
+          <option value="0">Any size</option>
+          <option value="1024">1 KB</option>
+          <option value="102400">100 KB</option>
+          <option value="1048576">1 MB</option>
+          <option value="10485760">10 MB</option>
+          <option value="104857600">100 MB</option>
+        </select>
+      </label>
+      <label>Keep
+        <select id="optKeep">
+          <option value="oldest">Oldest copy</option>
+          <option value="shortest">Shortest path</option>
+          <option value="alpha">First A–Z</option>
+        </select>
+      </label>
+    </div>
+  </div>
+
+  <div class="card" id="progressWrap">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+      <b id="progressTitle">Scanning…</b>
+      <button id="cancelBtn" type="button" class="small">Cancel</button>
+    </div>
+    <div class="bar"><div id="progressBar"></div></div>
+    <div id="progressText"></div>
+  </div>
+
+  <div id="results" class="hidden">
+    <div class="stats">
+      <div class="stat"><div class="n" id="stScanned">–</div><div class="l">files scanned</div></div>
+      <div class="stat"><div class="n" id="stGroups">–</div><div class="l">duplicate groups</div></div>
+      <div class="stat"><div class="n" id="stCopies">–</div><div class="l">extra copies</div></div>
+      <div class="stat"><div class="n" id="stWasted">–</div><div class="l">reclaimable space</div></div>
+    </div>
+    <div class="toolbar">
+      <input type="search" id="filter" placeholder="Filter by file name or path…">
+      <button id="csvBtn" type="button">Export CSV</button>
+      <button id="txtBtn" type="button">Export list (.txt)</button>
+      <button id="copyBtn" type="button">Copy duplicate paths</button>
+    </div>
+    <p class="note" id="resultNote"></p>
+    <div id="groups"></div>
+    <p style="text-align:center"><button id="moreBtn" type="button" class="hidden">Show more groups</button></p>
+  </div>
+
+  <p class="note">This page only lists duplicates — it never deletes or moves anything.
+    “Keep” marks the copy suggested by your Keep rule; every other copy in the group is
+    listed as a duplicate in the exports.</p>
+</div>
+<div id="toast"></div>
+<script>
+"use strict";
+/*CORE-START*/
+/* Incremental SHA-256 (FIPS 180-4), so large files are hashed in slices
+   instead of being loaded into memory whole. */
+var SHA_K=[0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+function rotr(x,n){return (x>>>n)|(x<<(32-n));}
+function Sha256(){
+  this.h=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  this.buf=new Uint8Array(64); this.bufLen=0; this.total=0;
+}
+Sha256.prototype._block=function(b,off){
+  var w=new Int32Array(64),i,t;
+  for(i=0;i<16;i++)w[i]=(b[off+i*4]<<24)|(b[off+i*4+1]<<16)|(b[off+i*4+2]<<8)|b[off+i*4+3];
+  for(i=16;i<64;i++){
+    var s0=rotr(w[i-15],7)^rotr(w[i-15],18)^(w[i-15]>>>3);
+    var s1=rotr(w[i-2],17)^rotr(w[i-2],19)^(w[i-2]>>>10);
+    w[i]=(w[i-16]+s0+w[i-7]+s1)|0;
+  }
+  var a=this.h[0],bb=this.h[1],c=this.h[2],d=this.h[3],e=this.h[4],f=this.h[5],g=this.h[6],hh=this.h[7];
+  for(i=0;i<64;i++){
+    var S1=rotr(e,6)^rotr(e,11)^rotr(e,25);
+    var ch=(e&f)^(~e&g);
+    t=(hh+S1+ch+SHA_K[i]+w[i])|0;
+    var S0=rotr(a,2)^rotr(a,13)^rotr(a,22);
+    var mj=(a&bb)^(a&c)^(bb&c);
+    var t2=(S0+mj)|0;
+    hh=g;g=f;f=e;e=(d+t)|0;d=c;c=bb;bb=a;a=(t+t2)|0;
+  }
+  this.h[0]=(this.h[0]+a)|0;this.h[1]=(this.h[1]+bb)|0;this.h[2]=(this.h[2]+c)|0;this.h[3]=(this.h[3]+d)|0;
+  this.h[4]=(this.h[4]+e)|0;this.h[5]=(this.h[5]+f)|0;this.h[6]=(this.h[6]+g)|0;this.h[7]=(this.h[7]+hh)|0;
+};
+Sha256.prototype.update=function(data){
+  this.total+=data.length;
+  var off=0;
+  if(this.bufLen){
+    var take=Math.min(64-this.bufLen,data.length);
+    this.buf.set(data.subarray(0,take),this.bufLen);
+    this.bufLen+=take;off+=take;
+    if(this.bufLen===64){this._block(this.buf,0);this.bufLen=0;}
+  }
+  while(off+64<=data.length){this._block(data,off);off+=64;}
+  if(off<data.length){this.buf.set(data.subarray(off),0);this.bufLen=data.length-off;}
+  return this;
+};
+Sha256.prototype.hex=function(){
+  var bitLenHi=Math.floor(this.total/0x20000000),bitLenLo=(this.total<<3)>>>0;
+  var padLen=(this.bufLen<56?56:120)-this.bufLen;
+  var tail=new Uint8Array(this.bufLen+padLen+8);
+  tail.set(this.buf.subarray(0,this.bufLen),0);
+  tail[this.bufLen]=0x80;
+  var n=tail.length;
+  tail[n-8]=(bitLenHi>>>24)&255;tail[n-7]=(bitLenHi>>>16)&255;tail[n-6]=(bitLenHi>>>8)&255;tail[n-5]=bitLenHi&255;
+  tail[n-4]=(bitLenLo>>>24)&255;tail[n-3]=(bitLenLo>>>16)&255;tail[n-2]=(bitLenLo>>>8)&255;tail[n-1]=bitLenLo&255;
+  for(var off=0;off<n;off+=64)this._block(tail,off);
+  return this.h.map(function(x){return ("00000000"+(x>>>0).toString(16)).slice(-8);}).join("");
+};
+function formatBytes(n){
+  if(n<1024)return n+" B";
+  var u=["KB","MB","GB","TB"],i=-1;
+  do{n/=1024;i++;}while(n>=1024&&i<u.length-1);
+  return (n>=100?n.toFixed(0):n.toFixed(1))+" "+u[i];
+}
+function isHiddenPath(p){
+  return p.split("/").some(function(part){return part.length>1&&part.charAt(0)===".";});
+}
+async function hashSlice(file,start,end,hasher){
+  var buf=await file.slice(start,end).arrayBuffer();
+  hasher.update(new Uint8Array(buf));
+}
+async function sampleHash(file){
+  /* First + middle + last 64 KB plus the size: eliminates most same-size
+     non-duplicates without reading whole large files. */
+  var size=file.size,chunk=65536,h=new Sha256();
+  h.update(new TextEncoder().encode("size:"+size+";"));
+  await hashSlice(file,0,Math.min(chunk,size),h);
+  var mid=Math.max(0,Math.floor(size/2)-chunk/2);
+  await hashSlice(file,mid,Math.min(mid+chunk,size),h);
+  await hashSlice(file,Math.max(0,size-chunk),size,h);
+  return h.hex();
+}
+async function fullHash(file,token,onChunk){
+  var h=new Sha256(),step=1048576,lastYield=Date.now();
+  for(var off=0;off<file.size;off+=step){
+    if(token&&token.cancelled)throw new Error("cancelled");
+    await hashSlice(file,off,Math.min(off+step,file.size),h);
+    if(onChunk)onChunk(Math.min(off+step,file.size),file.size);
+    if(Date.now()-lastYield>50){await new Promise(function(r){setTimeout(r,0);});lastYield=Date.now();}
+  }
+  if(file.size===0)h.update(new Uint8Array(0));
+  return h.hex();
+}
+/* files: [{name,path,size,lastModified,slice}] -> exact-duplicate groups.
+   Staged: size, then sample hash, then full SHA-256 only for survivors. */
+async function findDuplicateGroups(files,opts,onProgress,token){
+  opts=opts||{};
+  var errors=[];
+  var scanned=files.filter(function(f){
+    if(opts.ignoreHidden&&isHiddenPath(f.path))return false;
+    if(opts.ignoreEmpty&&f.size===0)return false;
+    if(opts.minSize&&f.size<opts.minSize)return false;
+    return true;
+  });
+  function progress(phase,done,total,label){
+    if(onProgress)onProgress({phase:phase,done:done,total:total,label:label||""});
+  }
+  var bySize=new Map();
+  scanned.forEach(function(f){
+    if(!bySize.has(f.size))bySize.set(f.size,[]);
+    bySize.get(f.size).push(f);
+  });
+  var candidates=[];
+  bySize.forEach(function(list){if(list.length>1)candidates.push.apply(candidates,list);});
+  progress("size",scanned.length,scanned.length,
+    scanned.length+" files, "+candidates.length+" share a size with another file");
+  /* Sample-hash stage (small files go straight to full hash). */
+  var bySample=new Map(),done=0;
+  for(var i=0;i<candidates.length;i++){
+    if(token&&token.cancelled)throw new Error("cancelled");
+    var f=candidates[i];
+    try{
+      var key=f.size<=196608?"small:"+f.size:f.size+":"+(await sampleHash(f));
+      if(!bySample.has(key))bySample.set(key,[]);
+      bySample.get(key).push(f);
+    }catch(e){if(e.message==="cancelled")throw e;errors.push({path:f.path,error:String(e)});}
+    progress("sample",++done,candidates.length,f.path);
+  }
+  var finalists=[];
+  bySample.forEach(function(list){if(list.length>1)finalists.push.apply(finalists,list);});
+  var byHash=new Map();done=0;
+  for(var j=0;j<finalists.length;j++){
+    if(token&&token.cancelled)throw new Error("cancelled");
+    var g=finalists[j];
+    try{
+      var hash=await fullHash(g,token,function(read,total){
+        progress("hash",done,finalists.length,g.path+" ("+formatBytes(read)+" / "+formatBytes(total)+")");
+      });
+      var k=g.size+":"+hash;
+      if(!byHash.has(k))byHash.set(k,{hash:hash,size:g.size,files:[]});
+      byHash.get(k).files.push(g);
+    }catch(e){if(e.message==="cancelled")throw e;errors.push({path:g.path,error:String(e)});}
+    progress("hash",++done,finalists.length,g.path);
+  }
+  var groups=[];
+  byHash.forEach(function(gr){
+    if(gr.files.length<2)return;
+    gr.files.sort(function(a,b){return a.path<b.path?-1:a.path>b.path?1:0;});
+    gr.wasted=gr.size*(gr.files.length-1);
+    groups.push(gr);
+  });
+  groups.sort(function(a,b){return b.wasted-a.wasted||b.size-a.size;});
+  return {groups:groups,errors:errors,scanned:scanned.length,totalFiles:files.length};
+}
+function pickKeep(files,rule){
+  var sorted=files.slice();
+  if(rule==="shortest")sorted.sort(function(a,b){return a.path.length-b.path.length||(a.path<b.path?-1:1);});
+  else if(rule==="alpha")sorted.sort(function(a,b){return a.path<b.path?-1:1;});
+  else sorted.sort(function(a,b){return (a.lastModified||0)-(b.lastModified||0)||(a.path<b.path?-1:1);});
+  return sorted[0];
+}
+if(typeof module!=="undefined"&&module.exports){
+  module.exports={Sha256:Sha256,formatBytes:formatBytes,isHiddenPath:isHiddenPath,
+    findDuplicateGroups:findDuplicateGroups,pickKeep:pickKeep,fullHash:fullHash};
+}
+/*CORE-END*/
+</script>
+<script>
+"use strict";
+var $=function(id){return document.getElementById(id);};
+var state={groups:[],scanned:0,errors:[],shown:200,token:null,rootName:""};
+function esc(s){return String(s).replace(/[&<>"']/g,function(c){
+  return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];});}
+function toast(msg){var t=$("toast");t.textContent=msg;t.classList.add("show");
+  clearTimeout(t._h);t._h=setTimeout(function(){t.classList.remove("show");},2200);}
+function keepRule(){return $("optKeep").value;}
+function groupRows(){
+  var q=$("filter").value.trim().toLowerCase();
+  return state.groups.filter(function(gr){
+    return !q||gr.files.some(function(f){return f.path.toLowerCase().indexOf(q)>=0;});
+  });
+}
+function render(){
+  var groups=state.groups;
+  var copies=groups.reduce(function(n,g){return n+g.files.length-1;},0);
+  var wasted=groups.reduce(function(n,g){return n+g.wasted;},0);
+  $("stScanned").textContent=state.scanned.toLocaleString();
+  $("stGroups").textContent=groups.length.toLocaleString();
+  $("stCopies").textContent=copies.toLocaleString();
+  $("stWasted").textContent=formatBytes(wasted);
+  $("results").classList.remove("hidden");
+  var rows=groupRows(),rule=keepRule();
+  $("resultNote").textContent=groups.length===0
+    ?"No exact duplicates found in "+state.scanned.toLocaleString()+" scanned files."
+    :"Showing "+Math.min(state.shown,rows.length).toLocaleString()+" of "+rows.length.toLocaleString()+
+     " groups, largest reclaimable space first."+
+     (state.errors.length?" "+state.errors.length+" file(s) could not be read and were skipped.":"");
+  $("groups").innerHTML=rows.slice(0,state.shown).map(function(gr,gi){
+    var keep=pickKeep(gr.files,rule);
+    var files=gr.files.map(function(f){
+      var isKeep=f===keep;
+      var when=f.lastModified?new Date(f.lastModified).toLocaleDateString(undefined,
+        {year:"numeric",month:"short",day:"numeric"}):"";
+      return '<div class="file"><span class="badge '+(isKeep?"keep":"dup")+'">'+
+        (isKeep?"KEEP":"DUPLICATE")+'</span><span class="path">'+esc(f.path)+
+        '</span><span class="when">'+esc(when)+'</span>'+
+        '<button type="button" class="small copyOne" data-path="'+esc(f.path)+'">Copy path</button></div>';
+    }).join("");
+    return '<div class="group"><h3>'+gr.files.length+' copies × '+formatBytes(gr.size)+
+      ' — reclaim '+formatBytes(gr.wasted)+'</h3>'+
+      '<div class="meta">SHA-256 '+esc(gr.hash.slice(0,16))+'…</div>'+files+'</div>';
+  }).join("");
+  $("moreBtn").classList.toggle("hidden",rows.length<=state.shown);
+  Array.prototype.forEach.call(document.querySelectorAll(".copyOne"),function(btn){
+    btn.addEventListener("click",function(){copyText(btn.getAttribute("data-path"),"Path copied");});
+  });
+}
+function duplicatePaths(){
+  var rule=keepRule(),out=[];
+  state.groups.forEach(function(gr){
+    var keep=pickKeep(gr.files,rule);
+    gr.files.forEach(function(f){if(f!==keep)out.push(f.path);});
+  });
+  return out;
+}
+function copyText(text,msg){
+  function done(){toast(msg);}
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(done,function(){fallback();});
+  }else fallback();
+  function fallback(){
+    var ta=document.createElement("textarea");ta.value=text;document.body.appendChild(ta);
+    ta.select();try{document.execCommand("copy");done();}catch(e){toast("Copy failed — use Export instead");}
+    ta.remove();
+  }
+}
+function download(name,text,type){
+  var a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob([text],{type:type}));
+  a.download=name;document.body.appendChild(a);a.click();
+  setTimeout(function(){URL.revokeObjectURL(a.href);a.remove();},500);
+}
+function csvCell(v){v=String(v);return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v;}
+$("csvBtn").addEventListener("click",function(){
+  var rule=keepRule(),lines=["group,sha256,size_bytes,role,modified,path"];
+  state.groups.forEach(function(gr,gi){
+    var keep=pickKeep(gr.files,rule);
+    gr.files.forEach(function(f){
+      lines.push([gi+1,gr.hash,gr.size,f===keep?"keep":"duplicate",
+        f.lastModified?new Date(f.lastModified).toISOString():"",f.path].map(csvCell).join(","));
+    });
+  });
+  download("duplicates.csv",lines.join("\n")+"\n","text/csv");
+  toast("duplicates.csv downloaded");
+});
+$("txtBtn").addEventListener("click",function(){
+  var rule=keepRule(),out=[];
+  state.groups.forEach(function(gr){
+    var keep=pickKeep(gr.files,rule);
+    out.push(gr.files.length+" copies x "+formatBytes(gr.size)+" (reclaim "+formatBytes(gr.wasted)+")");
+    gr.files.forEach(function(f){out.push((f===keep?"  KEEP      ":"  DUPLICATE ")+f.path);});
+    out.push("");
+  });
+  download("duplicates.txt",out.join("\n"),"text/plain");
+  toast("duplicates.txt downloaded");
+});
+$("copyBtn").addEventListener("click",function(){
+  var paths=duplicatePaths();
+  if(!paths.length){toast("No duplicate paths to copy");return;}
+  copyText(paths.join("\n"),paths.length+" duplicate paths copied");
+});
+$("filter").addEventListener("input",function(){state.shown=200;render();});
+$("optKeep").addEventListener("change",function(){if(state.groups.length)render();});
+$("moreBtn").addEventListener("click",function(){state.shown+=200;render();});
+
+async function scan(fileList){
+  var files=Array.prototype.map.call(fileList,function(f){
+    return {name:f.name,path:f.webkitRelativePath||f._relPath||f.name,
+      size:f.size,lastModified:f.lastModified,slice:function(a,b){return f.slice(a,b);}};
+  });
+  if(!files.length){toast("No files found in that folder");return;}
+  state.rootName=(files[0].path.split("/")[0]||"folder");
+  state.token={cancelled:false};state.shown=200;
+  $("progressWrap").style.display="block";
+  $("results").classList.add("hidden");
+  $("pickBtn").disabled=true;
+  var opts={ignoreHidden:$("optHidden").checked,ignoreEmpty:$("optEmpty").checked,
+    minSize:parseInt($("optMin").value,10)||0};
+  try{
+    var res=await findDuplicateGroups(files,opts,function(p){
+      var titles={size:"Grouping by size…",sample:"Checking likely matches…",hash:"Hashing exact matches…"};
+      $("progressTitle").textContent=titles[p.phase]||"Scanning…";
+      $("progressBar").style.width=(p.total?Math.round(p.done/p.total*100):0)+"%";
+      $("progressText").textContent=p.label;
+    },state.token);
+    state.groups=res.groups;state.scanned=res.scanned;state.errors=res.errors;
+    render();
+    toast(res.groups.length?res.groups.length+" duplicate groups found":"No duplicates found");
+  }catch(e){
+    if(e.message==="cancelled")toast("Scan cancelled");
+    else{toast("Scan failed: "+e.message);}
+  }finally{
+    $("progressWrap").style.display="none";
+    $("pickBtn").disabled=false;
+    $("picker").value="";
+  }
+}
+$("cancelBtn").addEventListener("click",function(){if(state.token)state.token.cancelled=true;});
+$("pickBtn").addEventListener("click",function(){$("picker").click();});
+$("picker").addEventListener("change",function(e){scan(e.target.files);});
+
+/* Drag & drop: traverse dropped folders recursively. */
+function entryToFiles(entry,path,out){
+  return new Promise(function(resolve){
+    if(entry.isFile){
+      entry.file(function(f){f._relPath=path+f.name;out.push(f);resolve();},function(){resolve();});
+    }else if(entry.isDirectory){
+      var reader=entry.createReader(),all=[];
+      (function readBatch(){
+        reader.readEntries(function(entries){
+          if(!entries.length){
+            Promise.all(all.map(function(en){
+              return entryToFiles(en,path+entry.name+"/",out);
+            })).then(resolve);
+          }else{all.push.apply(all,entries);readBatch();}
+        },function(){resolve();});
+      })();
+    }else resolve();
+  });
+}
+var drop=$("drop");
+["dragenter","dragover"].forEach(function(ev){
+  drop.addEventListener(ev,function(e){e.preventDefault();drop.classList.add("over");});
+});
+["dragleave","drop"].forEach(function(ev){
+  drop.addEventListener(ev,function(e){e.preventDefault();drop.classList.remove("over");});
+});
+drop.addEventListener("drop",async function(e){
+  var items=e.dataTransfer.items,out=[],jobs=[];
+  for(var i=0;i<items.length;i++){
+    var entry=items[i].webkitGetAsEntry&&items[i].webkitGetAsEntry();
+    if(entry)jobs.push(entryToFiles(entry,"",out));
+    else{var f=items[i].getAsFile();if(f)out.push(f);}
+  }
+  await Promise.all(jobs);
+  scan(out);
+});
+</script>
+</body>
+</html>
