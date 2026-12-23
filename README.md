@@ -41,6 +41,10 @@ Open **`duplicate-file-finder.html`** in Safari, Chrome, or any browser, then
 click **Select Folder…** or drag a folder onto the page. It works with Wi-Fi off
 and makes zero network requests.
 
+- Chrome asks **"Upload N files to this site?"** when you pick a folder. That is
+  Chrome's standard wording for folder access, even for a local file. Clicking
+  **Upload** only lets the page read those files on your Mac — the page has no
+  network code and sends nothing anywhere. Turn Wi-Fi off and it still works.
 - Options: ignore hidden files, ignore empty files, minimum size, and which copy
   to mark as **KEEP** (oldest / shortest path / first A–Z).
 - Results can be filtered, exported as CSV or a text list, or copied as a list
