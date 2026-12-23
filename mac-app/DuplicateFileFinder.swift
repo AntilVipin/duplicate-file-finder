@@ -15,6 +15,7 @@ struct FoundFile: Identifiable, Hashable {
     let url: URL
     let size: Int64
     let modified: Date
+    var isSource = false   // true for files in the selected folder (across-Mac mode)
 }
 
 struct DuplicateGroup: Identifiable {
@@ -22,19 +23,42 @@ struct DuplicateGroup: Identifiable {
     let hash: String
     let size: Int64
     var files: [FoundFile]
-    var wasted: Int64 { size * Int64(max(files.count - 1, 0)) }
+    var sourceFiles: [FoundFile] { files.filter { $0.isSource } }
+    var outsideFiles: [FoundFile] { files.filter { !$0.isSource } }
+    var wasted: Int64 {
+        // Across-Mac mode: every outside copy is reclaimable (source is kept).
+        // Within-folder mode: all but one copy.
+        sourceFiles.isEmpty
+            ? size * Int64(max(files.count - 1, 0))
+            : size * Int64(outsideFiles.count)
+    }
 }
 
 struct ScanOptions {
     var ignoreHidden = true
     var ignoreEmpty = true
     var minSize: Int64 = 0
+    var includeLibrary = false   // ~/Library + app data (across-Mac search)
 }
 
 struct ScanResult {
     var groups: [DuplicateGroup]
-    var scanned: Int
+    var scanned: Int        // source/within-folder file count
+    var searched: Int = 0   // files examined across the Mac (across mode)
     var unreadable: Int
+}
+
+enum ScanMode: String, CaseIterable, Identifiable {
+    case within = "Duplicates in folder"
+    case across = "Copies across my Mac"
+    var id: String { rawValue }
+}
+
+enum SearchScope: String, CaseIterable, Identifiable {
+    case wholeMac = "Whole Mac"
+    case home = "Home folder"
+    case custom = "Choose folder…"
+    var id: String { rawValue }
 }
 
 enum KeepRule: String, CaseIterable, Identifiable {
@@ -69,37 +93,207 @@ func formatBytes(_ n: Int64) -> String {
 enum ScanError: Error { case cancelled }
 
 enum Scanner {
+    // Directory names never descended into during an across-Mac search:
+    // sealed system areas (read-only, duplicates there can't be removed)
+    // and dependency trees that would drown the results.
+    private static let prunedNames: Set<String> = ["node_modules", ".Trash"]
+    private static let prunedPaths: Set<String> = [
+        "/System", "/private", "/usr", "/bin", "/sbin", "/etc", "/var",
+        "/Library/Caches", "/Library/Logs",
+    ]
+    private static let packageExtensions: Set<String> = [
+        "app", "bundle", "framework", "photoslibrary", "musiclibrary",
+        "tvlibrary", "imovielibrary", "key", "pages", "numbers",
+    ]
+
+    struct CollectConfig {
+        var ignoreHidden = true
+        var ignoreEmpty = true
+        var minSize: Int64 = 0
+        var sizeFilter: Set<Int64>? = nil      // only keep files of these sizes
+        var excludePaths: Set<String> = []     // canonical paths to skip (source files)
+        var pruneLibrary = false               // skip ~/Library
+        var pruneNoise = false                 // skip node_modules etc. (search side)
+        var markSource = false
+    }
+
+    struct Collected {
+        var files: [FoundFile] = []
+        var examined = 0
+        var unreadable = 0
+    }
+
+    static func canonical(_ url: URL) -> String {
+        url.resolvingSymlinksInPath().path
+    }
+
+    /// Recursive file collection with pruning. Symlinks are not followed and
+    /// package bundles (apps, Photos library, …) are not descended into.
+    static func collect(roots: [URL], config: CollectConfig,
+                        progress: @escaping (String, Double?) -> Void,
+                        isCancelled: @escaping () -> Bool) throws -> Collected {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey,
+                                      .fileSizeKey, .contentModificationDateKey]
+        let homeLibrary = canonical(fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library"))
+        var result = Collected()
+        let debug = ProcessInfo.processInfo.environment["DFF_DEBUG"] == "1"
+        if debug {
+            FileHandle.standardError.write(Data(
+                "collect roots=\(roots.map { $0.path }) sizeFilter=\(String(describing: config.sizeFilter)) exclude=\(config.excludePaths.count) pruneLib=\(config.pruneLibrary) pruneNoise=\(config.pruneNoise)\n".utf8))
+        }
+        var stack: [URL] = roots.reversed()
+        var seenDirs = Set<String>()
+        while let dir = stack.popLast() {
+            if isCancelled() { throw ScanError.cancelled }
+            let dirPath = canonical(dir)
+            if seenDirs.contains(dirPath) { continue }
+            seenDirs.insert(dirPath)
+            let children: [URL]
+            do {
+                children = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys,
+                                                      options: [])
+            } catch {
+                if debug {
+                    FileHandle.standardError.write(Data("collect unreadable dir \(dir.path): \(error)\n".utf8))
+                }
+                result.unreadable += 1
+                continue
+            }
+            if debug {
+                FileHandle.standardError.write(Data("collect dir \(dir.path) children=\(children.count)\n".utf8))
+            }
+            for url in children {
+                if isCancelled() { throw ScanError.cancelled }
+                let name = url.lastPathComponent
+                if config.ignoreHidden && name.hasPrefix(".") { continue }
+                guard let values = try? url.resourceValues(forKeys: Set(keys)),
+                      values.isSymbolicLink != true else { continue }
+                if values.isDirectory == true {
+                    if packageExtensions.contains(url.pathExtension.lowercased()) { continue }
+                    let path = canonical(url)
+                    if prunedPaths.contains(path) { continue }
+                    if config.pruneLibrary && path == homeLibrary { continue }
+                    if config.pruneNoise && prunedNames.contains(name) { continue }
+                    stack.append(url)
+                } else if values.isRegularFile == true, let size = values.fileSize {
+                    result.examined += 1
+                    let size64 = Int64(size)
+                    if config.ignoreEmpty && size64 == 0 { continue }
+                    if size64 < config.minSize { continue }
+                    if let filter = config.sizeFilter, !filter.contains(size64) { continue }
+                    if config.excludePaths.contains(canonical(url)) { continue }
+                    result.files.append(FoundFile(
+                        url: url, size: size64,
+                        modified: values.contentModificationDate ?? .distantPast,
+                        isSource: config.markSource))
+                    if result.examined % 5000 == 0 {
+                        progress("Scanning… \(result.examined) files checked, \(result.files.count) possible matches",
+                                 nil)
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    /// Roots for "whole Mac": your home folder, /Applications, /Users/Shared
+    /// and every mounted external volume. Sealed system folders are excluded
+    /// by the collector's pruning (see prunedPaths).
+    static func wholeMacRoots() -> [URL] {
+        let fm = FileManager.default
+        var roots = [fm.homeDirectoryForCurrentUser,
+                     URL(fileURLWithPath: "/Applications"),
+                     URL(fileURLWithPath: "/Users/Shared")]
+        if let volumes = try? fm.contentsOfDirectory(
+            at: URL(fileURLWithPath: "/Volumes"), includingPropertiesForKeys: [.isSymbolicLinkKey],
+            options: []) {
+            for volume in volumes {
+                let isLink = (try? volume.resourceValues(forKeys: [.isSymbolicLinkKey]))?
+                    .isSymbolicLink ?? false
+                // The boot volume appears here as a symlink to / — skip it,
+                // its contents are already covered by the roots above.
+                if !isLink { roots.append(volume) }
+            }
+        }
+        let existing = roots.filter { fm.fileExists(atPath: $0.path) }
+        if ProcessInfo.processInfo.environment["DFF_DEBUG"] == "1" {
+            FileHandle.standardError.write(Data("wholeMacRoots all=\(roots.map { $0.path }) existing=\(existing.map { $0.path })\n".utf8))
+        }
+        return existing
+    }
+
+    /// Duplicates within one folder (original mode).
     static func scan(root: URL, options: ScanOptions,
                      progress: @escaping (String, Double?) -> Void,
                      isCancelled: @escaping () -> Bool) throws -> ScanResult {
-        let fm = FileManager.default
-        var enumOptions: FileManager.DirectoryEnumerationOptions = [.skipsPackageDescendants]
-        if options.ignoreHidden { enumOptions.insert(.skipsHiddenFiles) }
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey,
-                                      .fileSizeKey, .contentModificationDateKey]
-        guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: keys,
-                                             options: enumOptions) else {
-            return ScanResult(groups: [], scanned: 0, unreadable: 0)
-        }
-        var files: [FoundFile] = []
-        var unreadable = 0
-        for case let url as URL in enumerator {
-            if isCancelled() { throw ScanError.cancelled }
-            guard let values = try? url.resourceValues(forKeys: Set(keys)),
-                  values.isRegularFile == true, values.isSymbolicLink != true,
-                  let size = values.fileSize else { continue }
-            let size64 = Int64(size)
-            if options.ignoreEmpty && size64 == 0 { continue }
-            if size64 < options.minSize { continue }
-            files.append(FoundFile(url: url, size: size64,
-                                   modified: values.contentModificationDate ?? .distantPast))
-        }
-        progress("Found \(files.count) files. Grouping by size…", nil)
+        let collected = try collect(
+            roots: [root],
+            config: CollectConfig(ignoreHidden: options.ignoreHidden,
+                                  ignoreEmpty: options.ignoreEmpty,
+                                  minSize: options.minSize),
+            progress: progress, isCancelled: isCancelled)
+        progress("Found \(collected.files.count) files. Grouping by size…", nil)
+        var unreadable = collected.unreadable
+        let groups = try exactGroups(files: collected.files, progress: progress,
+                                     isCancelled: isCancelled, unreadable: &unreadable)
+        return ScanResult(groups: groups, scanned: collected.files.count,
+                          unreadable: unreadable)
+    }
 
+    /// Copies across the Mac: every file in the selected folder (and its
+    /// subfolders) is a source file; the search roots are scanned for exact
+    /// copies of those files anywhere else. Only groups with at least one
+    /// source file AND at least one outside copy are returned.
+    static func scanAcross(source: URL, searchRoots: [URL], options: ScanOptions,
+                           progress: @escaping (String, Double?) -> Void,
+                           isCancelled: @escaping () -> Bool) throws -> ScanResult {
+        progress("Collecting files in \(source.lastPathComponent)…", nil)
+        let sourceCollected = try collect(
+            roots: [source],
+            config: CollectConfig(ignoreHidden: options.ignoreHidden,
+                                  ignoreEmpty: options.ignoreEmpty,
+                                  minSize: options.minSize,
+                                  markSource: true),
+            progress: progress, isCancelled: isCancelled)
+        let sourceFiles = sourceCollected.files
+        let sourceSizes = Set(sourceFiles.map { $0.size })
+        let sourcePaths = Set(sourceFiles.map { canonical($0.url) })
+        progress("\(sourceFiles.count) source files. Scanning the rest of your Mac for copies…", nil)
+
+        let outside = try collect(
+            roots: searchRoots,
+            config: CollectConfig(ignoreHidden: options.ignoreHidden,
+                                  ignoreEmpty: options.ignoreEmpty,
+                                  minSize: options.minSize,
+                                  sizeFilter: sourceSizes,
+                                  excludePaths: sourcePaths,
+                                  pruneLibrary: !options.includeLibrary,
+                                  pruneNoise: true),
+            progress: progress, isCancelled: isCancelled)
+        progress("Checked \(outside.examined) files across your Mac; \(outside.files.count) share a size with a source file. Hashing…", 0)
+
+        // Only source files that could have an outside copy need hashing.
+        let outsideSizes = Set(outside.files.map { $0.size })
+        let sourceCandidates = sourceFiles.filter { outsideSizes.contains($0.size) }
+        var unreadable = sourceCollected.unreadable + outside.unreadable
+        let allGroups = try exactGroups(files: sourceCandidates + outside.files,
+                                        progress: progress, isCancelled: isCancelled,
+                                        unreadable: &unreadable)
+        let groups = allGroups.filter { !$0.sourceFiles.isEmpty && !$0.outsideFiles.isEmpty }
+        return ScanResult(groups: groups, scanned: sourceFiles.count,
+                          searched: outside.examined, unreadable: unreadable)
+    }
+
+    /// Staged exact matching: size -> sample hash -> full SHA-256.
+    private static func exactGroups(files: [FoundFile],
+                                    progress: @escaping (String, Double?) -> Void,
+                                    isCancelled: @escaping () -> Bool,
+                                    unreadable: inout Int) throws -> [DuplicateGroup] {
         var bySize: [Int64: [FoundFile]] = [:]
         for f in files { bySize[f.size, default: []].append(f) }
         let candidates = bySize.values.filter { $0.count > 1 }.flatMap { $0 }
-        progress("\(candidates.count) files share a size with another file. Checking contents…", 0)
 
         var bySample: [String: [FoundFile]] = [:]
         for (i, f) in candidates.enumerated() {
@@ -140,10 +334,13 @@ enum Scanner {
 
         var groups = byHash.values.filter { $0.files.count > 1 }
         for i in groups.indices {
-            groups[i].files.sort { $0.url.path < $1.url.path }
+            // Source files first, then outside copies, each A–Z.
+            groups[i].files.sort {
+                $0.isSource != $1.isSource ? $0.isSource : $0.url.path < $1.url.path
+            }
         }
         groups.sort { $0.wasted != $1.wasted ? $0.wasted > $1.wasted : $0.size > $1.size }
-        return ScanResult(groups: groups, scanned: files.count, unreadable: unreadable)
+        return groups
     }
 
     private static func hex(_ digest: SHA256.Digest) -> String {
@@ -191,7 +388,12 @@ final class Model: ObservableObject {
     @Published var progressValue: Double?
     @Published var groups: [DuplicateGroup] = []
     @Published var scanned = 0
+    @Published var searched = 0
     @Published var unreadable = 0
+    @Published var mode: ScanMode = .within
+    @Published var scope: SearchScope = .wholeMac
+    @Published var customSearchFolder: URL?
+    @Published var includeLibrary = false
     @Published var hasScanned = false
     @Published var search = ""
     @Published var ignoreHidden = true
@@ -203,7 +405,11 @@ final class Model: ObservableObject {
     private var task: Task<Void, Never>?
     private var lastProgressUpdate = Date.distantPast
 
-    var extraCopies: Int { groups.reduce(0) { $0 + $1.files.count - 1 } }
+    var extraCopies: Int {
+        mode == .across
+            ? groups.reduce(0) { $0 + $1.outsideFiles.count }
+            : groups.reduce(0) { $0 + $1.files.count - 1 }
+    }
     var reclaimable: Int64 { groups.reduce(0) { $0 + $1.wasted } }
     var filteredGroups: [DuplicateGroup] {
         let q = search.trimmingCharacters(in: .whitespaces).lowercased()
@@ -211,9 +417,34 @@ final class Model: ObservableObject {
         return groups.filter { g in g.files.contains { $0.url.path.lowercased().contains(q) } }
     }
     var duplicateFiles: [FoundFile] {
-        groups.flatMap { g in
+        if mode == .across {
+            // Source-folder files are always kept; only outside copies go.
+            return groups.flatMap { $0.outsideFiles }
+        }
+        return groups.flatMap { g in
             let keep = keepFile(in: g, rule: keepRule)
             return g.files.filter { $0 != keep }
+        }
+    }
+
+    var searchRoots: [URL] {
+        switch scope {
+        case .wholeMac: return Scanner.wholeMacRoots()
+        case .home: return [FileManager.default.homeDirectoryForCurrentUser]
+        case .custom: return customSearchFolder.map { [$0] } ?? []
+        }
+    }
+
+    func chooseSearchFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Search Here"
+        panel.message = "Choose the folder to search for copies of the selected folder's files."
+        if panel.runModal() == .OK, let url = panel.url {
+            customSearchFolder = url
+            scope = .custom
         }
     }
 
@@ -223,7 +454,9 @@ final class Model: ObservableObject {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.prompt = "Scan Folder"
-        panel.message = "Choose a folder to scan for duplicate files. Everything stays on this Mac."
+        panel.message = mode == .across
+            ? "Choose the source folder. Every file in it (and its subfolders) will be checked for exact copies across your Mac."
+            : "Choose a folder to scan for duplicate files. Everything stays on this Mac."
         if panel.runModal() == .OK, let url = panel.url {
             scan(url)
         }
@@ -237,26 +470,40 @@ final class Model: ObservableObject {
         progressText = "Scanning \(url.path)…"
         progressValue = nil
         let options = ScanOptions(ignoreHidden: ignoreHidden,
-                                  ignoreEmpty: ignoreEmpty, minSize: minSize)
+                                  ignoreEmpty: ignoreEmpty, minSize: minSize,
+                                  includeLibrary: includeLibrary)
+        let mode = self.mode
+        let roots = searchRoots
+        if mode == .across && roots.isEmpty {
+            scanning = false
+            message = "Choose a folder to search in first (Search scope → Choose folder…)."
+            return
+        }
         task?.cancel()
         task = Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let result = try Scanner.scan(root: url, options: options,
-                    progress: { text, value in
-                        Task { @MainActor [weak self] in
-                            guard let self else { return }
-                            if Date().timeIntervalSince(self.lastProgressUpdate) > 0.1 || value == nil {
-                                self.lastProgressUpdate = Date()
-                                self.progressText = text
-                                self.progressValue = value
-                            }
+                let progress: (String, Double?) -> Void = { text, value in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if Date().timeIntervalSince(self.lastProgressUpdate) > 0.1 || value == nil {
+                            self.lastProgressUpdate = Date()
+                            self.progressText = text
+                            self.progressValue = value
                         }
-                    },
-                    isCancelled: { Task.isCancelled })
+                    }
+                }
+                let result = mode == .across
+                    ? try Scanner.scanAcross(source: url, searchRoots: roots, options: options,
+                                             progress: progress,
+                                             isCancelled: { Task.isCancelled })
+                    : try Scanner.scan(root: url, options: options,
+                                       progress: progress,
+                                       isCancelled: { Task.isCancelled })
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.groups = result.groups
                     self.scanned = result.scanned
+                    self.searched = result.searched
                     self.unreadable = result.unreadable
                     self.scanning = false
                     self.hasScanned = true
@@ -285,7 +532,9 @@ final class Model: ObservableObject {
         let paths = duplicateFiles.map { $0.url.path }.joined(separator: "\n")
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(paths, forType: .string)
-        message = "\(duplicateFiles.count) duplicate paths copied."
+        message = mode == .across
+            ? "\(duplicateFiles.count) outside-copy paths copied."
+            : "\(duplicateFiles.count) duplicate paths copied."
     }
 
     func exportCSV() {
@@ -298,8 +547,10 @@ final class Model: ObservableObject {
         for (i, g) in groups.enumerated() {
             let keep = keepFile(in: g, rule: keepRule)
             for f in g.files {
-                let cells = ["\(i + 1)", g.hash, "\(g.size)",
-                             f == keep ? "keep" : "duplicate",
+                let role = mode == .across
+                    ? (f.isSource ? "source" : "outside_copy")
+                    : (f == keep ? "keep" : "duplicate")
+                let cells = ["\(i + 1)", g.hash, "\(g.size)", role,
                              iso.string(from: f.modified), f.url.path]
                 lines.append(cells.map(csvCell).joined(separator: ","))
             }
@@ -330,10 +581,15 @@ final class Model: ObservableObject {
         groups = groups.compactMap { g in
             var g = g
             g.files = g.files.filter { !trashed.contains($0.url.path) }
+            if mode == .across {
+                return (!g.sourceFiles.isEmpty && !g.outsideFiles.isEmpty) ? g : nil
+            }
             return g.files.count > 1 ? g : nil
         }
         message = failures == 0
-            ? "Moved \(trashed.count) duplicates to the Trash. The kept copies were not touched."
+            ? (mode == .across
+                ? "Moved \(trashed.count) outside copies to the Trash. Files in the selected folder were not touched."
+                : "Moved \(trashed.count) duplicates to the Trash. The kept copies were not touched.")
             : "Moved \(trashed.count) to the Trash; \(failures) could not be moved."
     }
 }
@@ -348,6 +604,13 @@ struct ContentView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             header
+            Picker("Mode", selection: $model.mode) {
+                ForEach(ScanMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .disabled(model.scanning)
+            if model.mode == .across { scopeRow }
             options
             if model.scanning { progress }
             if model.hasScanned { summary; toolbar; results }
@@ -383,12 +646,18 @@ struct ContentView: View {
             Text(model.message ?? "")
         }
         .confirmationDialog(
-            "Move \(model.duplicateFiles.count) duplicates to the Trash?",
+            model.mode == .across
+                ? "Move \(model.duplicateFiles.count) outside copies to the Trash?"
+                : "Move \(model.duplicateFiles.count) duplicates to the Trash?",
             isPresented: $confirmTrash, titleVisibility: .visible) {
             Button("Move to Trash", role: .destructive) { model.moveDuplicatesToTrash() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This reclaims \(formatBytes(model.reclaimable)). One copy of each file is kept (\(model.keepRule.rawValue.lowercased())). Trashed files can be restored from the Trash.")
+            if model.mode == .across {
+                Text("This reclaims \(formatBytes(model.reclaimable)). Files in the selected folder are kept; only copies found elsewhere on your Mac are trashed. Trashed files can be restored from the Trash.")
+            } else {
+                Text("This reclaims \(formatBytes(model.reclaimable)). One copy of each file is kept (\(model.keepRule.rawValue.lowercased())). Trashed files can be restored from the Trash.")
+            }
         }
     }
 
@@ -396,7 +665,9 @@ struct ContentView: View {
         HStack(alignment: .top, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Duplicate File Finder").font(.largeTitle.bold())
-                Text(model.folder?.path ?? "Pick a folder, or drag one onto this window. Subfolders are included.")
+                Text(model.folder?.path ?? (model.mode == .across
+                    ? "Pick a source folder — every file in it and its subfolders will be checked for exact copies across your Mac."
+                    : "Pick a folder, or drag one onto this window. Subfolders are included."))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
@@ -404,12 +675,34 @@ struct ContentView: View {
             if model.scanning {
                 Button("Cancel", role: .cancel) { model.cancelScan() }
             } else {
+                if let folder = model.folder {
+                    Button("Scan Again") { model.scan(folder) }
+                        .controlSize(.large)
+                }
                 Button("Select Folder…") { model.chooseFolder() }
                     .keyboardShortcut("o", modifiers: .command)
                     .controlSize(.large)
                     .buttonStyle(.borderedProminent)
             }
         }
+    }
+
+    private var scopeRow: some View {
+        HStack(spacing: 14) {
+            Picker("Search scope", selection: $model.scope) {
+                ForEach(SearchScope.allCases) { scope in Text(scope.rawValue).tag(scope) }
+            }
+            .fixedSize()
+            if model.scope == .custom {
+                Button(model.customSearchFolder?.path ?? "Choose search folder…") {
+                    model.chooseSearchFolder()
+                }
+                .lineLimit(1)
+            }
+            Toggle("Include Library & app data", isOn: $model.includeLibrary)
+            Spacer()
+        }
+        .disabled(model.scanning)
     }
 
     private var options: some View {
@@ -425,10 +718,12 @@ struct ContentView: View {
                 Text("100 MB").tag(Int64(104_857_600))
             }
             .fixedSize()
-            Picker("Keep", selection: $model.keepRule) {
-                ForEach(KeepRule.allCases) { rule in Text(rule.rawValue).tag(rule) }
+            if model.mode == .within {
+                Picker("Keep", selection: $model.keepRule) {
+                    ForEach(KeepRule.allCases) { rule in Text(rule.rawValue).tag(rule) }
+                }
+                .fixedSize()
             }
-            .fixedSize()
             Spacer()
         }
         .disabled(model.scanning)
@@ -447,11 +742,17 @@ struct ContentView: View {
     }
 
     private var summary: some View {
-        HStack(spacing: 12) {
-            stat("\(model.scanned)", "files scanned")
-            stat("\(model.groups.count)", "duplicate groups")
-            stat("\(model.extraCopies)", "extra copies")
-            stat(formatBytes(model.reclaimable), "reclaimable")
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                stat("\(model.scanned)", model.mode == .across ? "source files" : "files scanned")
+                stat("\(model.groups.count)", "duplicate groups")
+                stat("\(model.extraCopies)", model.mode == .across ? "copies elsewhere" : "extra copies")
+                stat(formatBytes(model.reclaimable), "reclaimable")
+            }
+            if model.mode == .across {
+                Text("Searched \(model.searched) files across your Mac. System folders, app bundles and the Photos library are not searched inside\(model.includeLibrary ? "" : "; Library & app data excluded").")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -472,9 +773,10 @@ struct ContentView: View {
                 .textFieldStyle(.roundedBorder)
             Button("Export CSV") { model.exportCSV() }
                 .disabled(model.groups.isEmpty)
-            Button("Copy Duplicate Paths") { model.copyPaths() }
+            Button(model.mode == .across ? "Copy Outside Paths" : "Copy Duplicate Paths") { model.copyPaths() }
                 .disabled(model.groups.isEmpty)
-            Button("Move Duplicates to Trash…", role: .destructive) { confirmTrash = true }
+            Button(model.mode == .across ? "Move Outside Copies to Trash…" : "Move Duplicates to Trash…",
+                   role: .destructive) { confirmTrash = true }
                 .disabled(model.groups.isEmpty)
         }
     }
@@ -482,7 +784,9 @@ struct ContentView: View {
     private var results: some View {
         Group {
             if model.groups.isEmpty {
-                Text("No exact duplicates found in \(model.scanned) scanned files.")
+                Text(model.mode == .across
+                    ? "No copies of the \(model.scanned) source files were found elsewhere on your Mac."
+                    : "No exact duplicates found in \(model.scanned) scanned files.")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
@@ -493,7 +797,11 @@ struct ContentView: View {
                                 fileRow(file, group: group)
                             }
                         } header: {
-                            Text("\(group.files.count) copies × \(formatBytes(group.size)) — reclaim \(formatBytes(group.wasted))")
+                            if model.mode == .across {
+                                Text("\(group.sourceFiles.count) in selected folder + \(group.outsideFiles.count) elsewhere × \(formatBytes(group.size)) — reclaim \(formatBytes(group.wasted))")
+                            } else {
+                                Text("\(group.files.count) copies × \(formatBytes(group.size)) — reclaim \(formatBytes(group.wasted))")
+                            }
                         }
                     }
                 }
@@ -507,9 +815,12 @@ struct ContentView: View {
     }
 
     private func fileRow(_ file: FoundFile, group: DuplicateGroup) -> some View {
-        let isKeep = file == keepFile(in: group, rule: model.keepRule)
+        let isKeep = model.mode == .across ? file.isSource
+            : file == keepFile(in: group, rule: model.keepRule)
+        let badge = model.mode == .across ? (file.isSource ? "SOURCE" : "COPY")
+            : (isKeep ? "KEEP" : "DUPLICATE")
         return HStack(spacing: 10) {
-            Text(isKeep ? "KEEP" : "DUPLICATE")
+            Text(badge)
                 .font(.caption2.bold())
                 .padding(.horizontal, 7).padding(.vertical, 3)
                 .background(isKeep ? Color.green.opacity(0.18) : Color.orange.opacity(0.2))
@@ -545,6 +856,50 @@ struct ContentView: View {
 struct DuplicateFileFinderApp: App {
     init() {
         let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--scan-across"), i + 1 < args.count {
+            // --scan-across <source-folder> [--scope whole|home|<folder>]
+            //                               [--include-hidden] [--include-library]
+            var options = ScanOptions()
+            options.ignoreHidden = !args.contains("--include-hidden")
+            options.includeLibrary = args.contains("--include-library")
+            // NOTE: build with -Onone (see build-mac-app.sh). swiftc -O
+            // (Swift 6.0.3) miscompiles this roots computation and the
+            // scan silently searches nothing.
+            let scopeValue = args.firstIndex(of: "--scope").flatMap {
+                $0 + 1 < args.count ? args[$0 + 1] : nil
+            }
+            let roots: [URL]
+            if scopeValue == "home" {
+                roots = [FileManager.default.homeDirectoryForCurrentUser]
+            } else if let scopeValue, scopeValue != "whole" {
+                roots = [URL(fileURLWithPath: scopeValue)]
+            } else {
+                roots = Scanner.wholeMacRoots()
+            }
+            let source = URL(fileURLWithPath: args[i + 1])
+            if ProcessInfo.processInfo.environment["DFF_DEBUG"] == "1" {
+                FileHandle.standardError.write(Data("cli args=\(args) roots=\(roots.map { $0.path })\n".utf8))
+            }
+            do {
+                let result = try Scanner.scanAcross(source: source, searchRoots: roots,
+                                                    options: options,
+                                                    progress: { _, _ in },
+                                                    isCancelled: { false })
+                let copies = result.groups.reduce(0) { $0 + $1.outsideFiles.count }
+                let wasted = result.groups.reduce(Int64(0)) { $0 + $1.wasted }
+                print("source=\(result.scanned) searched=\(result.searched) groups=\(result.groups.count) outside_copies=\(copies) wasted=\(wasted) unreadable=\(result.unreadable)")
+                for g in result.groups {
+                    print("GROUP size=\(g.size) source=\(g.sourceFiles.count) outside=\(g.outsideFiles.count) hash=\(g.hash)")
+                    for f in g.files {
+                        print("\(f.isSource ? "SOURCE" : "COPY") \(f.url.path)")
+                    }
+                }
+                exit(0)
+            } catch {
+                FileHandle.standardError.write(Data("scan-across failed: \(error)\n".utf8))
+                exit(2)
+            }
+        }
         if let i = args.firstIndex(of: "--scan"), i + 1 < args.count {
             var options = ScanOptions()
             options.ignoreHidden = !args.contains("--include-hidden")

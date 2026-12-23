@@ -17,6 +17,23 @@ Silicon + Intel, macOS 13+). No browser, no "upload" dialog — click
 with full paths, KEEP/DUPLICATE badges, Reveal in Finder, CSV export, copy
 paths, and an optional confirmed move-to-Trash.
 
+Two modes (segmented control at the top):
+
+- **Duplicates in folder** — duplicates among the files inside the selected
+  folder and its subfolders.
+- **Copies across my Mac** — select a source folder; every file in it and its
+  subfolders is checked for exact copies elsewhere on the Mac. Search scope:
+  **Whole Mac** (your home folder, /Applications, /Users/Shared, and mounted
+  external volumes), **Home folder**, or a folder you choose. Results show
+  SOURCE files (in the selected folder, always kept) and COPY files found
+  elsewhere, with reclaimable space, CSV export (roles `source` /
+  `outside_copy`), and **Move Outside Copies to Trash…**. Sealed system
+  folders, app bundles, the Photos library, `node_modules`, and (unless you
+  tick "Include Library & app data") `~/Library` are not searched inside —
+  duplicates there can't or shouldn't be removed. A whole-Mac scan reads file
+  sizes first and only hashes size matches, so it stays fast; progress and
+  Cancel are shown while it runs.
+
 Build and install it on your own Mac (needs Xcode Command Line Tools):
 
 ```

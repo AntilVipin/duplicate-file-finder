@@ -11,17 +11,21 @@ BUILD_DIR="${1:-$HOME/Applications}"
 APP="$BUILD_DIR/$APP_NAME.app"
 SRC="DuplicateFileFinder.swift"
 
+# NOTE: -Onone is deliberate. swiftc -O/-Osize (Swift 6.0.3) miscompiles
+# the across-Mac search-roots computation in this file (roots end up empty
+# and the scan silently finds nothing). Unoptimized Swift is plenty fast
+# here: hashing is CryptoKit, enumeration is Foundation.
 echo "Compiling (this can take a minute)..."
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 # Universal binary when possible, native-only as fallback.
-if swiftc -O -parse-as-library -target arm64-apple-macos13.0 "$SRC" -o /tmp/dff-arm64 2>/tmp/dff-arm64.log \
-   && swiftc -O -parse-as-library -target x86_64-apple-macos13.0 "$SRC" -o /tmp/dff-x86_64 2>/tmp/dff-x86.log; then
+if swiftc -Onone -parse-as-library -target arm64-apple-macos13.0 "$SRC" -o /tmp/dff-arm64 2>/tmp/dff-arm64.log \
+   && swiftc -Onone -parse-as-library -target x86_64-apple-macos13.0 "$SRC" -o /tmp/dff-x86_64 2>/tmp/dff-x86.log; then
     lipo -create /tmp/dff-arm64 /tmp/dff-x86_64 -output "$APP/Contents/MacOS/DuplicateFileFinder"
     echo "Built universal binary (Apple Silicon + Intel)."
 else
     echo "Universal build unavailable, building native only."
-    swiftc -O -parse-as-library "$SRC" -o "$APP/Contents/MacOS/DuplicateFileFinder"
+    swiftc -Onone -parse-as-library "$SRC" -o "$APP/Contents/MacOS/DuplicateFileFinder"
 fi
 chmod +x "$APP/Contents/MacOS/DuplicateFileFinder"
 cp Info.plist "$APP/Contents/Info.plist"
