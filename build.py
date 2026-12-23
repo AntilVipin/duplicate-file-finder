@@ -38,7 +38,9 @@ with zipfile.ZipFile(share, "w") as zf:
 source = OUT / "duplicate-file-finder-source.zip"
 with zipfile.ZipFile(source, "w") as zf:
     for name in ["src.html", "DuplicateFinder.command", "README.md",
-                 "START-HERE.txt", "test.js", "build.py"]:
+                 "START-HERE.txt", "test.js", "build.py",
+                 "mac-app/DuplicateFileFinder.swift", "mac-app/Info.plist",
+                 "mac-app/build-mac-app.sh", "mac-app/icon.png"]:
         add(zf, HERE / name, name)
     add(zf, OUT / "duplicate-file-finder.html", "duplicate-file-finder.html")
 

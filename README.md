@@ -3,12 +3,36 @@
 Find and list exact duplicate files inside a folder on a Mac. Files are compared
 by their **contents** (SHA-256), not by name — so `IMG_1234.jpg` and
 `IMG_1234 (1).jpg` are caught, while two different files that happen to share a
-name or a size are not flagged. Nothing is ever deleted or moved; the tool only
-lists what it finds.
+name or a size are not flagged. Scanning only lists what it finds — the one
+exception is the native app's "Move Duplicates to Trash…" button, which acts
+only after you confirm, and keeps one copy of every file.
 
-There are two ways to use it. Both work fully offline and upload nothing.
+There are three ways to use it. All work fully offline and upload nothing.
 
-## Option 1 — Mac double-click scanner (full paths, saved report)
+## Option 1 — Native Mac app (recommended)
+
+**Duplicate File Finder.app** is a real macOS app (SwiftUI, universal for Apple
+Silicon + Intel, macOS 13+). No browser, no "upload" dialog — click
+**Select Folder…** or drag a folder onto the window. It lists duplicate groups
+with full paths, KEEP/DUPLICATE badges, Reveal in Finder, CSV export, copy
+paths, and an optional confirmed move-to-Trash.
+
+Build and install it on your own Mac (needs Xcode Command Line Tools):
+
+```
+cd mac-app
+bash build-mac-app.sh
+```
+
+That compiles the Swift source, bundles the app, ad-hoc signs it, and installs
+it into `~/Applications`. Because it is built on your Mac, Gatekeeper lets it
+run locally with no warnings. A prebuilt `DuplicateFileFinder-mac.zip` is also
+provided; if macOS blocks a downloaded copy, right-click → **Open** once, or
+just build it yourself with the command above. First scan of Downloads /
+Desktop / Documents may ask for folder access — that is macOS privacy
+permission; click Allow.
+
+## Option 2 — Mac double-click scanner (full paths, saved report)
 
 Best for large folders.
 
@@ -35,7 +59,7 @@ Command-line use (Terminal):
 Options: `--out DIR`, `--no-open`, `--min-size BYTES`, `--include-hidden`,
 `--include-empty`. It uses only `perl`, which ships with macOS — nothing to install.
 
-## Option 2 — Single-file web tool (no install, any browser)
+## Option 3 — Single-file web tool (no install, any browser)
 
 Open **`duplicate-file-finder.html`** in Safari, Chrome, or any browser, then
 click **Select Folder…** or drag a folder onto the page. It works with Wi-Fi off
@@ -65,6 +89,9 @@ ignored by default. Symlinks are not followed.
 
 ## Source
 
+- `mac-app/` — native macOS app: `DuplicateFileFinder.swift` (SwiftUI),
+  `Info.plist`, `build-mac-app.sh`, `icon.png`. The app binary also has a
+  `--scan <folder>` command-line mode used by the tests.
 - `src.html` — readable source of the web tool (it is already self-contained).
 - `DuplicateFinder.command` — the Mac scanner (perl).
 - `test.js` — tests: SHA-256 vectors, grouping logic, and an end-to-end run of
